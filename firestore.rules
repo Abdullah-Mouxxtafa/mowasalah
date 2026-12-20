@@ -1,0 +1,223 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function self(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+    function userData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function isDriver() {
+      return signedIn() && userData().role == "driver";
+    }
+    function isApprovedDriver() {
+      return isDriver() && userData().approvalStatus == "approved";
+    }
+    function isPassenger() {
+      return signedIn() && userData().role == "passenger";
+    }
+    function hasSettings() {
+      return exists(/databases/$(database)/documents/settings/app);
+    }
+    function fare() {
+      return hasSettings()
+        ? get(/databases/$(database)/documents/settings/app).data.fareAmount
+        : 5;
+    }
+    function sameMoney(a, b) {
+      return a == b || float(a) == float(b);
+    }
+    function initialBalance() {
+      return hasSettings()
+        ? get(/databases/$(database)/documents/settings/app).data.initialDemoBalance
+        : 150;
+    }
+    function rechargeAmount() {
+      return hasSettings()
+        ? get(/databases/$(database)/documents/settings/app).data.demoRechargeAmount
+        : 50;
+    }
+
+    match /settings/{doc} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    match /users/{uid} {
+      allow read: if self(uid);
+      allow create: if self(uid)
+        && request.resource.data.role in ["passenger", "driver"]
+        && (
+          (request.resource.data.role == "passenger"
+            && request.resource.data.walletBalance == initialBalance()
+            && request.resource.data.get("approvalStatus", null) == null)
+          || (request.resource.data.role == "driver"
+            && request.resource.data.walletBalance == 0
+            && request.resource.data.approvalStatus == "pending")
+        );
+      allow update: if self(uid)
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.get("approvalStatus", null) == resource.data.get("approvalStatus", null)
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.createdAt == resource.data.createdAt
+        && (
+          request.resource.data.walletBalance == resource.data.walletBalance
+          || (resource.data.role == "passenger" && (
+            sameMoney(request.resource.data.walletBalance, resource.data.walletBalance - fare())
+            || sameMoney(request.resource.data.walletBalance, resource.data.walletBalance + rechargeAmount())
+          ))
+        );
+      allow delete: if false;
+    }
+
+    match /vehicles/{vehicleId} {
+      allow read: if signedIn();
+      allow create: if isDriver()
+        && request.resource.data.driverId == request.auth.uid
+        && request.resource.data.seatCount == 14
+        && request.resource.data.activeTripId == null;
+      allow update: if signedIn()
+        && resource.data.driverId == request.auth.uid
+        && request.resource.data.driverId == resource.data.driverId
+        && request.resource.data.seatCount == 14
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["code", "plate", "routeLabel", "activeTripId"])
+        && (
+          request.resource.data.activeTripId == resource.data.activeTripId
+          || request.resource.data.activeTripId == null
+          || isApprovedDriver()
+        );
+      allow delete: if false;
+    }
+
+    match /trips/{tripId} {
+      allow read: if signedIn() && (
+        resource.data.driverId == request.auth.uid || resource.data.status == "active"
+      );
+      allow create: if isApprovedDriver()
+        && request.resource.data.driverId == request.auth.uid
+        && request.resource.data.status == "active"
+        && request.resource.data.seats.size() == 14;
+      allow update: if (isApprovedDriver()
+          && resource.data.driverId == request.auth.uid
+          && request.resource.data.driverId == resource.data.driverId
+          && request.resource.data.vehicleId == resource.data.vehicleId)
+        || passengerSeatUpdate();
+      allow delete: if false;
+    }
+
+    match /rideSessions/{sessionId} {
+      allow read: if signedIn() && (
+        resource.data.passengerId == request.auth.uid
+        || (isApprovedDriver() && resource.data.driverId == request.auth.uid)
+      );
+      allow create: if isPassenger()
+        && request.resource.data.passengerId == request.auth.uid
+        && request.resource.data.status == "pending_payment"
+        && request.resource.data.seatNumber >= 1
+        && request.resource.data.seatNumber <= 14;
+      allow update: if signedIn() && (
+        (resource.data.passengerId == request.auth.uid
+          && resource.data.status == "pending_payment"
+          && request.resource.data.status == "paid"
+          && request.resource.data.passengerId == resource.data.passengerId
+          && sameMoney(request.resource.data.fareAmount, fare()))
+        || (isApprovedDriver()
+          && resource.data.driverId == request.auth.uid
+          && request.resource.data.passengerId == resource.data.passengerId
+          && request.resource.data.status in ["exited", "cancelled"])
+      );
+      allow delete: if false;
+    }
+
+    match /payments/{sessionId} {
+      allow get: if signedIn() && (
+        resource == null
+        || resource.data.passengerId == request.auth.uid
+        || resource.data.driverId == request.auth.uid
+      );
+      allow list: if signedIn() && (
+        resource.data.passengerId == request.auth.uid
+        || resource.data.driverId == request.auth.uid
+      );
+      allow create: if isPassenger()
+        && request.resource.data.passengerId == request.auth.uid
+        && request.resource.data.sessionId == sessionId
+        && sameMoney(request.resource.data.amount, fare())
+        && request.resource.data.status in ["success", "failed"];
+      allow update: if isPassenger()
+        && resource.data.passengerId == request.auth.uid
+        && resource.data.status == "failed"
+        && request.resource.data.status == "success"
+        && sameMoney(request.resource.data.amount, fare())
+        && request.resource.data.passengerId == resource.data.passengerId;
+      allow delete: if false;
+    }
+
+    match /activeClaims/{uid} {
+      allow read: if self(uid) || isApprovedDriver();
+      allow create, update: if self(uid);
+      allow delete: if self(uid)
+        || (isApprovedDriver()
+          && get(/databases/$(database)/documents/trips/$(resource.data.tripId)).data.driverId == request.auth.uid);
+    }
+
+    function tripCoreSame() {
+      return request.resource.data.driverId == resource.data.driverId
+        && request.resource.data.vehicleId == resource.data.vehicleId
+        && request.resource.data.status == resource.data.status
+        && request.resource.data.startedAt == resource.data.startedAt
+        && request.resource.data.activeKey == resource.data.activeKey
+        && request.resource.data.fareAmount == resource.data.fareAmount;
+    }
+    function seatSame(n) {
+      return request.resource.data.seats[n] == resource.data.seats[n];
+    }
+    function onlySeat(n) {
+      return (n == "1" || seatSame("1"))
+        && (n == "2" || seatSame("2"))
+        && (n == "3" || seatSame("3"))
+        && (n == "4" || seatSame("4"))
+        && (n == "5" || seatSame("5"))
+        && (n == "6" || seatSame("6"))
+        && (n == "7" || seatSame("7"))
+        && (n == "8" || seatSame("8"))
+        && (n == "9" || seatSame("9"))
+        && (n == "10" || seatSame("10"))
+        && (n == "11" || seatSame("11"))
+        && (n == "12" || seatSame("12"))
+        && (n == "13" || seatSame("13"))
+        && (n == "14" || seatSame("14"));
+    }
+    function claimSeat(n) {
+      return resource.data.seats[n].status == "available"
+        && request.resource.data.seats[n].status == "pending_payment"
+        && request.resource.data.seats[n].passengerId == request.auth.uid
+        && onlySeat(n);
+    }
+    function paySeat(n) {
+      return resource.data.seats[n].status == "pending_payment"
+        && request.resource.data.seats[n].status == "occupied"
+        && resource.data.seats[n].passengerId == request.auth.uid
+        && request.resource.data.seats[n].passengerId == request.auth.uid
+        && onlySeat(n);
+    }
+    function passengerSeatUpdate() {
+      return isPassenger()
+        && resource.data.status == "active"
+        && tripCoreSame()
+        && (
+          claimSeat("1") || claimSeat("2") || claimSeat("3") || claimSeat("4")
+          || claimSeat("5") || claimSeat("6") || claimSeat("7") || claimSeat("8")
+          || claimSeat("9") || claimSeat("10") || claimSeat("11") || claimSeat("12")
+          || claimSeat("13") || claimSeat("14")
+          || paySeat("1") || paySeat("2") || paySeat("3") || paySeat("4")
+          || paySeat("5") || paySeat("6") || paySeat("7") || paySeat("8")
+          || paySeat("9") || paySeat("10") || paySeat("11") || paySeat("12")
+          || paySeat("13") || paySeat("14")
+        );
+    }
+  }
+}
